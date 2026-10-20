@@ -810,89 +810,262 @@ public record Curiosidad(String titulo, String descripcion, String tituloPelicul
 
 ---
 
-## Parte 2: Advisors
+# Advisors en Spring AI
 
-### 2.1 Explicación
+## 1. ¿Qué es un Advisor?
 
-Un **Advisor** es un interceptor que se ejecuta **antes y después** de cada llamada al modelo hecha con `ChatClient`. Es la misma idea que un filtro de servlets o un aspecto de Spring AOP: no cambias tu controller, pero modificas el request, la respuesta o ambos.
+Un **Advisor** es un **interceptor** del `ChatClient`. Se ejecuta **antes** de enviar la petición al modelo y **después** de recibir la respuesta. Permite modificar, observar o bloquear la conversación sin tocar el controller.
+
+Si vienes de Spring clásico, es la misma idea que un **filtro de servlets** o un **aspecto de AOP**: la lógica transversal vive aparte de la lógica de negocio.
 
 ```
-Tu código → Advisor 1 → Advisor 2 → ChatModel → LLM
-          ←           ←           ←
+                 ┌─────────────┐   ┌─────────────┐
+Tu código ──────►│  Advisor A  │──►│  Advisor B  │──────► ChatModel ──► LLM
+(controller)     │  before()   │   │  before()   │
+                 │             │   │             │
+Tu código ◄──────│  after()    │◄──│  after()    │◄────── ChatModel ◄── LLM
+                 └─────────────┘   └─────────────┘
 ```
 
-Sirven para añadir comportamiento transversal:
+Lo importante del diagrama:
 
-- **Logging** de prompts y respuestas.
-- **Memoria de conversación** (reenviar el historial).
-- **RAG** (agregar documentos relevantes al prompt).
-- **Seguridad** (bloquear palabras o temas).
+- En la **ida** se ejecuta el método `before()` de cada advisor.
+- En la **vuelta** se ejecuta el método `after()` de cada advisor, en **orden inverso**.
+- Cada advisor recibe lo que le dejó el anterior: forman una **cadena**.
 
-### 2.2 Advisors incluidos
+### ¿Para qué se usa?
 
-| Advisor | Para qué sirve |
+| Caso de uso | Qué hace el advisor |
 |---|---|
-| `SimpleLoggerAdvisor` | Imprime request y response en el log |
-| `MessageChatMemoryAdvisor` | Memoria: inserta el historial como mensajes |
-| `PromptChatMemoryAdvisor` | Memoria: inserta el historial dentro del texto del system prompt |
-| `QuestionAnswerAdvisor` | RAG simple con un `VectorStore` |
-| `SafeGuardAdvisor` | Bloquea peticiones con palabras sensibles |
+| Logging | Imprime el prompt y la respuesta |
+| Memoria de conversación | Reenvía el historial al modelo (el LLM no recuerda nada por sí solo) |
+| RAG | Busca documentos relacionados y los agrega al prompt |
+| Seguridad / moderación | Bloquea peticiones con palabras o temas no permitidos |
+| Métricas | Mide tiempo de respuesta, tokens, etc. |
 
-### 2.3 Ejemplo 1: logging
+---
+
+## 2. Conceptos clave (el vocabulario)
+
+Antes de ver código, estas son las piezas que vas a encontrar:
+
+| Clase / interfaz | Qué es |
+|---|---|
+| `ChatClientRequest` | La **petición** que viaja hacia el modelo. Contiene el `Prompt` (mensajes del sistema y del usuario, opciones) y un `context`. |
+| `ChatClientResponse` | La **respuesta** que vuelve del modelo. Contiene el `ChatResponse` (el texto generado y sus metadatos) y el mismo `context`. |
+| `context` | Un `Map<String, Object>` que viaja con la petición y la respuesta. Sirve para **pasar datos entre advisors** o entre `before()` y `after()`. Es también donde van parámetros como el `CONVERSATION_ID`. |
+| `AdvisorChain` | La cadena de advisors. Es lo que le dice a un advisor "ahora sigue el siguiente". |
+| `BaseAdvisor` | Interfaz **simple** para crear advisors: solo implementas `before()` y `after()`. |
+| `CallAdvisor` | Interfaz **de control total** para llamadas normales (`.call()`): tú decides cuándo llamar al siguiente eslabón con `chain.nextCall(...)`. |
+| `StreamAdvisor` | Lo mismo, pero para respuestas en streaming (`.stream()`). |
+
+> **Regla práctica:** usa `BaseAdvisor` casi siempre (es más corto y funciona para `call` y `stream`). Usa `CallAdvisor` solo si necesitas envolver la llamada (por ejemplo, medir tiempo con un solo bloque) o **no llamar** al modelo.
+
+### Los objetos son inmutables
+
+`ChatClientRequest` y `Prompt` **no se modifican en el lugar**: cada cambio devuelve un **objeto nuevo**. Por eso, dentro de `before()` siempre tienes que **retornar el objeto nuevo**. Este es el error más común (ver sección 8).
+
+---
+
+## 3. Anatomía de un advisor: tu `BasicAdvisor` explicado
+
+Este es el esqueleto mínimo, comentado línea por línea:
 
 ```java
-this.chatClient = ChatClient.builder(chatModel)
-        .defaultAdvisors(new SimpleLoggerAdvisor())
-        .build();
+package com.example.springai.advisor;
+
+import org.springframework.ai.chat.client.ChatClientRequest;
+import org.springframework.ai.chat.client.ChatClientResponse;
+import org.springframework.ai.chat.client.advisor.api.AdvisorChain;
+import org.springframework.ai.chat.client.advisor.api.BaseAdvisor;
+
+public class BasicAdvisor implements BaseAdvisor {
+
+    // 1) ORDEN: menor número = se ejecuta primero en la ida (before)
+    //    y último en la vuelta (after).
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+
+    // 2) ANTES de llamar al modelo.
+    //    Recibes la petición, puedes modificarla y DEBES devolverla.
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        return request; // sin cambios
+    }
+
+    // 3) DESPUÉS de que el modelo respondió.
+    //    Recibes la respuesta, puedes inspeccionarla/modificarla y DEBES devolverla.
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        return response; // sin cambios
+    }
+}
 ```
+
+Qué hace cada método:
+
+| Método | Cuándo corre | Qué recibes | Qué debes devolver |
+|---|---|---|---|
+| `getOrder()` | Al armar la cadena | — | Un `int` que define la posición |
+| `before(...)` | Antes del modelo | `ChatClientRequest` | El request (original o modificado) |
+| `after(...)` | Después del modelo | `ChatClientResponse` | La response (original o modificada) |
+
+Además existe `getName()`, que por defecto devuelve el nombre de la clase. Solo lo sobrescribes si quieres un nombre distinto para logs o métricas.
+
+> Las firmas exactas pueden variar un poco entre versiones de Spring AI. Si algo no compila, deja que el IDE te sugiera los métodos a implementar (`Ctrl+I` / `Alt+Enter`).
+
+---
+
+## 4. Ejemplo 1: logging con `SimpleLoggerAdvisor`
+
+Es el advisor más fácil: ya viene incluido y **imprime en el log** el request y la response.
+
+**Paso 1:** registrarlo en el `ChatClient` (esto es lo que te faltaba en tu `defaultAdvisors()` vacío):
+
+```java
+@RestController
+@RequestMapping("/chats")
+public class ChatController_advisors {
+
+    private final ChatClient chatClient;
+
+    public ChatController_advisors(ChatModel chatModel) {
+        this.chatClient = ChatClient.builder(chatModel)
+                .defaultAdvisors(new SimpleLoggerAdvisor())   // <-- aquí
+                .build();
+    }
+
+    @GetMapping
+    public String chat() {
+        return chatClient.prompt()
+                .user("hola que tal?")
+                .call()
+                .content();
+    }
+}
+```
+
+**Paso 2:** activar el nivel `DEBUG` en `application.properties`:
 
 ```properties
 logging.level.org.springframework.ai.chat.client.advisor=DEBUG
 ```
 
-Sin el nivel `DEBUG` no verás nada en consola.
+**¿Por qué el paso 2?** `SimpleLoggerAdvisor` escribe con nivel `DEBUG`, y Spring Boot por defecto solo muestra `INFO` o superior. Sin esa línea, el advisor funciona pero **no verás nada** en consola.
 
-### 2.4 Ejemplo 2: memoria de conversación
+**Resultado esperado:** al llamar a `GET /chats`, verás en consola el `ChatClientRequest` (con tu mensaje) y el `ChatClientResponse` (con lo que respondió el modelo).
 
-```java
-ChatMemory chatMemory = MessageWindowChatMemory.builder()
-        .maxMessages(10)
-        .build();
+---
 
-this.chatClient = ChatClient.builder(chatModel)
-        .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
-        .build();
-```
+## 5. Ejemplo 2: advisor propio que modifica el prompt
+
+Aquí usamos `before()` para **cambiar la petición**: agregamos una instrucción al mensaje del sistema.
 
 ```java
-@GetMapping("/memoria")
-public String memoria(@RequestParam String mensaje) {
-    return chatClient.prompt()
-            .user(mensaje)
-            .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, "usuario-1"))
-            .call()
-            .content();
+public class TonoProfesionalAdvisor implements BaseAdvisor {
+
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        // 1. Creamos un Prompt NUEVO con el texto extra en el mensaje del sistema
+        Prompt promptModificado = request.prompt()
+                .augmentSystemMessage("Eres un profesional y respondes siempre con respeto.");
+
+        // 2. Creamos un request NUEVO que use ese prompt
+        return request.mutate()
+                .prompt(promptModificado)
+                .build();
+    }
+
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        return response; // no tocamos la respuesta
+    }
 }
 ```
 
-Pruébalo así: primero "Me llamo Carlos" y luego "¿Cómo me llamo?". Con el mismo `CONVERSATION_ID`, el modelo debería recordarlo.
+Explicación paso a paso:
 
-### 2.5 Ejemplo 3: advisor propio
+1. `request.prompt()` → obtiene el prompt actual.
+2. `.augmentSystemMessage("...")` → **devuelve un prompt nuevo** con ese texto añadido al mensaje del sistema (si no había mensaje de sistema, lo crea).
+3. `request.mutate()` → abre un *builder* para construir una copia del request.
+4. `.prompt(promptModificado).build()` → construye el request nuevo con el prompt cambiado.
+5. Lo **retornamos**: lo que devuelve `before()` es lo que recibe el siguiente eslabón de la cadena.
+
+Registro:
 
 ```java
-public class TiempoAdvisor implements CallAdvisor {
+this.chatClient = ChatClient.builder(chatModel)
+        .defaultAdvisors(new TonoProfesionalAdvisor())
+        .build();
+```
+
+> **Observa:** el controller no cambió. El comportamiento del modelo sí. Esa es la gracia de los advisors.
+
+---
+
+## 6. Ejemplo 3: advisor que mide el tiempo (usando el `context`)
+
+Este ejemplo muestra para qué sirve el `context`: **guardar un dato en `before()` y leerlo en `after()`**.
+
+```java
+public class TiempoAdvisor implements BaseAdvisor {
+
+    private static final String INICIO = "tiempo.inicio";
+
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        // Guardamos la hora de inicio en el context
+        return request.mutate()
+                .context(INICIO, System.currentTimeMillis())
+                .build();
+    }
+
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        // Leemos la hora de inicio que dejamos en before()
+        long inicio = (long) response.context().get(INICIO);
+        long duracion = System.currentTimeMillis() - inicio;
+
+        System.out.println("La llamada al modelo tardó " + duracion + " ms");
+        return response;
+    }
+}
+```
+
+¿Por qué necesitamos el `context`? Porque `before()` y `after()` son **dos métodos distintos**: las variables locales de uno no existen en el otro. El `context` viaja con la petición y regresa con la respuesta, así que es el "bolsillo" compartido.
+
+### Alternativa con `CallAdvisor`
+
+Si prefieres envolver la llamada en **un solo método** (sin `context`), implementa `CallAdvisor`:
+
+```java
+public class TiempoCallAdvisor implements CallAdvisor {
 
     @Override
     public ChatClientResponse adviseCall(ChatClientRequest request, CallAdvisorChain chain) {
         long inicio = System.currentTimeMillis();
-        ChatClientResponse response = chain.nextCall(request);   // continúa la cadena
+
+        ChatClientResponse response = chain.nextCall(request);   // <-- aquí se llama al resto de la cadena y al modelo
+
         System.out.println("Tardó " + (System.currentTimeMillis() - inicio) + " ms");
         return response;
     }
 
     @Override
     public String getName() {
-        return "TiempoAdvisor";
+        return "TiempoCallAdvisor";
     }
 
     @Override
@@ -902,42 +1075,534 @@ public class TiempoAdvisor implements CallAdvisor {
 }
 ```
 
+La clave es `chain.nextCall(request)`: **todo lo que escribas antes de esa línea es el "before", y todo lo de después es el "after"**. Si **no** llamas a `chain.nextCall(...)`, el modelo nunca se invoca (útil para bloquear peticiones).
+
+| | `BaseAdvisor` | `CallAdvisor` |
+|---|---|---|
+| Estructura | Dos métodos: `before` y `after` | Un método: `adviseCall` |
+| Compartir datos entre antes y después | Con el `context` | Con variables locales |
+| ¿Soporta streaming? | Sí | No (necesitas `StreamAdvisor` aparte) |
+| Dificultad | Más simple | Más control |
+
+---
+
+## 7. Ejemplo 4: memoria de conversación
+
+**El problema:** el LLM **no tiene memoria**. Cada llamada es independiente; si le dices "Me llamo Carlos" y luego preguntas "¿Cómo me llamo?", no lo sabe.
+
+**La solución:** un advisor de memoria guarda los mensajes anteriores y **los reenvía** en cada petición.
+
 ```java
-ChatClient.builder(chatModel)
-        .defaultAdvisors(new TiempoAdvisor())
+public ChatController_advisors(ChatModel chatModel) {
+
+    // 1. La memoria: guarda los últimos 10 mensajes
+    ChatMemory chatMemory = MessageWindowChatMemory.builder()
+            .maxMessages(10)
+            .build();
+
+    // 2. El advisor que usa esa memoria
+    this.chatClient = ChatClient.builder(chatModel)
+            .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
+            .build();
+}
+
+@GetMapping("/memoria")
+public String memoria(@RequestParam String mensaje) {
+    return chatClient.prompt()
+            .user(mensaje)
+            // 3. A qué conversación pertenece esta petición
+            .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, "usuario-1"))
+            .call()
+            .content();
+}
+```
+
+Qué es cada pieza:
+
+| Pieza | Función |
+|---|---|
+| `ChatMemory` | El **almacén** del historial. Por defecto vive en memoria RAM (se pierde al reiniciar la app). |
+| `MessageWindowChatMemory` | Implementación de ventana deslizante: conserva solo los **últimos N mensajes** (`maxMessages`). Así el prompt no crece sin límite. |
+| `MessageChatMemoryAdvisor` | El advisor. En `before()` **lee** el historial y lo inserta como mensajes; en `after()` **guarda** la nueva pregunta y respuesta. |
+| `CONVERSATION_ID` | Identificador de la conversación. Cada ID tiene su propio historial. Se pasa por el `context`. |
+
+**Cómo probarlo:**
+
+```
+GET /chats/memoria?mensaje=Me llamo Carlos
+GET /chats/memoria?mensaje=¿Cómo me llamo?      → "Te llamas Carlos"
+```
+
+Si cambias el `CONVERSATION_ID` (por ejemplo a `"usuario-2"`), el modelo **ya no recordará** a Carlos, porque es otra conversación. En una app real, ese ID debería venir del usuario autenticado o de la sesión, no estar fijo en el código.
+
+> `PromptChatMemoryAdvisor` hace lo mismo, pero en vez de añadir el historial como mensajes separados, lo mete **como texto dentro del system prompt**.
+
+---
+
+## 8. Ejemplo 5: seguridad con `SafeGuardAdvisor`
+
+Bloquea la petición si el mensaje contiene palabras prohibidas, **sin llegar a llamar al modelo** (ahorras costo).
+
+```java
+this.chatClient = ChatClient.builder(chatModel)
+        .defaultAdvisors(new SafeGuardAdvisor(List.of("contraseña", "tarjeta de crédito")))
         .build();
 ```
 
-> Las firmas de la interfaz pueden variar entre versiones de Spring AI; si no compila, revisa los métodos que te sugiere el IDE.
+Si el usuario escribe algo con esas palabras, el advisor responde con un mensaje de rechazo en lugar de enviar la consulta al LLM.
 
-### 2.6 Orden de ejecución
+---
 
-`getOrder()` define el orden: **menor número = se ejecuta primero** en la ida y último en la vuelta. Importa, por ejemplo, para que el logger vea el prompt ya modificado por la memoria (o antes de modificarlo, según lo que quieras).
+# Advisors en Spring AI
 
-### 2.7 Dónde se registran
+## 1. ¿Qué es un Advisor?
+
+Un **Advisor** es un **interceptor** del `ChatClient`. Se ejecuta **antes** de enviar la petición al modelo y **después** de recibir la respuesta. Permite modificar, observar o bloquear la conversación sin tocar el controller.
+
+Si vienes de Spring clásico, es la misma idea que un **filtro de servlets** o un **aspecto de AOP**: la lógica transversal vive aparte de la lógica de negocio.
+
+```
+                 ┌─────────────┐   ┌─────────────┐
+Tu código ──────►│  Advisor A  │──►│  Advisor B  │──────► ChatModel ──► LLM
+(controller)     │  before()   │   │  before()   │
+                 │             │   │             │
+Tu código ◄──────│  after()    │◄──│  after()    │◄────── ChatModel ◄── LLM
+                 └─────────────┘   └─────────────┘
+```
+
+Lo importante del diagrama:
+
+- En la **ida** se ejecuta el método `before()` de cada advisor.
+- En la **vuelta** se ejecuta el método `after()` de cada advisor, en **orden inverso**.
+- Cada advisor recibe lo que le dejó el anterior: forman una **cadena**.
+
+### ¿Para qué se usa?
+
+| Caso de uso | Qué hace el advisor |
+|---|---|
+| Logging | Imprime el prompt y la respuesta |
+| Memoria de conversación | Reenvía el historial al modelo (el LLM no recuerda nada por sí solo) |
+| RAG | Busca documentos relacionados y los agrega al prompt |
+| Seguridad / moderación | Bloquea peticiones con palabras o temas no permitidos |
+| Métricas | Mide tiempo de respuesta, tokens, etc. |
+
+---
+
+## 2. Conceptos clave (el vocabulario)
+
+Antes de ver código, estas son las piezas que vas a encontrar:
+
+| Clase / interfaz | Qué es |
+|---|---|
+| `ChatClientRequest` | La **petición** que viaja hacia el modelo. Contiene el `Prompt` (mensajes del sistema y del usuario, opciones) y un `context`. |
+| `ChatClientResponse` | La **respuesta** que vuelve del modelo. Contiene el `ChatResponse` (el texto generado y sus metadatos) y el mismo `context`. |
+| `context` | Un `Map<String, Object>` que viaja con la petición y la respuesta. Sirve para **pasar datos entre advisors** o entre `before()` y `after()`. Es también donde van parámetros como el `CONVERSATION_ID`. |
+| `AdvisorChain` | La cadena de advisors. Es lo que le dice a un advisor "ahora sigue el siguiente". |
+| `BaseAdvisor` | Interfaz **simple** para crear advisors: solo implementas `before()` y `after()`. |
+| `CallAdvisor` | Interfaz **de control total** para llamadas normales (`.call()`): tú decides cuándo llamar al siguiente eslabón con `chain.nextCall(...)`. |
+| `StreamAdvisor` | Lo mismo, pero para respuestas en streaming (`.stream()`). |
+
+> **Regla práctica:** usa `BaseAdvisor` casi siempre (es más corto y funciona para `call` y `stream`). Usa `CallAdvisor` solo si necesitas envolver la llamada (por ejemplo, medir tiempo con un solo bloque) o **no llamar** al modelo.
+
+### Los objetos son inmutables
+
+`ChatClientRequest` y `Prompt` **no se modifican en el lugar**: cada cambio devuelve un **objeto nuevo**. Por eso, dentro de `before()` siempre tienes que **retornar el objeto nuevo**. Este es el error más común (ver sección 8).
+
+---
+
+## 3. Anatomía de un advisor: tu `BasicAdvisor` explicado
+
+Este es el esqueleto mínimo, comentado línea por línea:
+
+```java
+package com.example.springai.advisor;
+
+import org.springframework.ai.chat.client.ChatClientRequest;
+import org.springframework.ai.chat.client.ChatClientResponse;
+import org.springframework.ai.chat.client.advisor.api.AdvisorChain;
+import org.springframework.ai.chat.client.advisor.api.BaseAdvisor;
+
+public class BasicAdvisor implements BaseAdvisor {
+
+    // 1) ORDEN: menor número = se ejecuta primero en la ida (before)
+    //    y último en la vuelta (after).
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+
+    // 2) ANTES de llamar al modelo.
+    //    Recibes la petición, puedes modificarla y DEBES devolverla.
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        return request; // sin cambios
+    }
+
+    // 3) DESPUÉS de que el modelo respondió.
+    //    Recibes la respuesta, puedes inspeccionarla/modificarla y DEBES devolverla.
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        return response; // sin cambios
+    }
+}
+```
+
+Qué hace cada método:
+
+| Método | Cuándo corre | Qué recibes | Qué debes devolver |
+|---|---|---|---|
+| `getOrder()` | Al armar la cadena | — | Un `int` que define la posición |
+| `before(...)` | Antes del modelo | `ChatClientRequest` | El request (original o modificado) |
+| `after(...)` | Después del modelo | `ChatClientResponse` | La response (original o modificada) |
+
+Además existe `getName()`, que por defecto devuelve el nombre de la clase. Solo lo sobrescribes si quieres un nombre distinto para logs o métricas.
+
+> Las firmas exactas pueden variar un poco entre versiones de Spring AI. Si algo no compila, deja que el IDE te sugiera los métodos a implementar (`Ctrl+I` / `Alt+Enter`).
+
+---
+
+## 4. Ejemplo 1: logging con `SimpleLoggerAdvisor`
+
+Es el advisor más fácil: ya viene incluido y **imprime en el log** el request y la response.
+
+**Paso 1:** registrarlo en el `ChatClient` (esto es lo que te faltaba en tu `defaultAdvisors()` vacío):
+
+```java
+@RestController
+@RequestMapping("/chats")
+public class ChatController_advisors {
+
+    private final ChatClient chatClient;
+
+    public ChatController_advisors(ChatModel chatModel) {
+        this.chatClient = ChatClient.builder(chatModel)
+                .defaultAdvisors(new SimpleLoggerAdvisor())   // <-- aquí
+                .build();
+    }
+
+    @GetMapping
+    public String chat() {
+        return chatClient.prompt()
+                .user("hola que tal?")
+                .call()
+                .content();
+    }
+}
+```
+
+**Paso 2:** activar el nivel `DEBUG` en `application.properties`:
+
+```properties
+logging.level.org.springframework.ai.chat.client.advisor=DEBUG
+```
+
+**¿Por qué el paso 2?** `SimpleLoggerAdvisor` escribe con nivel `DEBUG`, y Spring Boot por defecto solo muestra `INFO` o superior. Sin esa línea, el advisor funciona pero **no verás nada** en consola.
+
+**Resultado esperado:** al llamar a `GET /chats`, verás en consola el `ChatClientRequest` (con tu mensaje) y el `ChatClientResponse` (con lo que respondió el modelo).
+
+---
+
+## 5. Ejemplo 2: advisor propio que modifica el prompt
+
+Aquí usamos `before()` para **cambiar la petición**: agregamos una instrucción al mensaje del sistema.
+
+```java
+public class TonoProfesionalAdvisor implements BaseAdvisor {
+
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        // 1. Creamos un Prompt NUEVO con el texto extra en el mensaje del sistema
+        Prompt promptModificado = request.prompt()
+                .augmentSystemMessage("Eres un profesional y respondes siempre con respeto.");
+
+        // 2. Creamos un request NUEVO que use ese prompt
+        return request.mutate()
+                .prompt(promptModificado)
+                .build();
+    }
+
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        return response; // no tocamos la respuesta
+    }
+}
+```
+
+Explicación paso a paso:
+
+1. `request.prompt()` → obtiene el prompt actual.
+2. `.augmentSystemMessage("...")` → **devuelve un prompt nuevo** con ese texto añadido al mensaje del sistema (si no había mensaje de sistema, lo crea).
+3. `request.mutate()` → abre un *builder* para construir una copia del request.
+4. `.prompt(promptModificado).build()` → construye el request nuevo con el prompt cambiado.
+5. Lo **retornamos**: lo que devuelve `before()` es lo que recibe el siguiente eslabón de la cadena.
+
+Registro:
+
+```java
+this.chatClient = ChatClient.builder(chatModel)
+        .defaultAdvisors(new TonoProfesionalAdvisor())
+        .build();
+```
+
+> **Observa:** el controller no cambió. El comportamiento del modelo sí. Esa es la gracia de los advisors.
+
+---
+
+## 6. Ejemplo 3: advisor que mide el tiempo (usando el `context`)
+
+Este ejemplo muestra para qué sirve el `context`: **guardar un dato en `before()` y leerlo en `after()`**.
+
+```java
+public class TiempoAdvisor implements BaseAdvisor {
+
+    private static final String INICIO = "tiempo.inicio";
+
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+
+    @Override
+    public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+        // Guardamos la hora de inicio en el context
+        return request.mutate()
+                .context(INICIO, System.currentTimeMillis())
+                .build();
+    }
+
+    @Override
+    public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+        // Leemos la hora de inicio que dejamos en before()
+        long inicio = (long) response.context().get(INICIO);
+        long duracion = System.currentTimeMillis() - inicio;
+
+        System.out.println("La llamada al modelo tardó " + duracion + " ms");
+        return response;
+    }
+}
+```
+
+¿Por qué necesitamos el `context`? Porque `before()` y `after()` son **dos métodos distintos**: las variables locales de uno no existen en el otro. El `context` viaja con la petición y regresa con la respuesta, así que es el "bolsillo" compartido.
+
+### Alternativa con `CallAdvisor`
+
+Si prefieres envolver la llamada en **un solo método** (sin `context`), implementa `CallAdvisor`:
+
+```java
+public class TiempoCallAdvisor implements CallAdvisor {
+
+    @Override
+    public ChatClientResponse adviseCall(ChatClientRequest request, CallAdvisorChain chain) {
+        long inicio = System.currentTimeMillis();
+
+        ChatClientResponse response = chain.nextCall(request);   // <-- aquí se llama al resto de la cadena y al modelo
+
+        System.out.println("Tardó " + (System.currentTimeMillis() - inicio) + " ms");
+        return response;
+    }
+
+    @Override
+    public String getName() {
+        return "TiempoCallAdvisor";
+    }
+
+    @Override
+    public int getOrder() {
+        return 0;
+    }
+}
+```
+
+La clave es `chain.nextCall(request)`: **todo lo que escribas antes de esa línea es el "before", y todo lo de después es el "after"**. Si **no** llamas a `chain.nextCall(...)`, el modelo nunca se invoca (útil para bloquear peticiones).
+
+| | `BaseAdvisor` | `CallAdvisor` |
+|---|---|---|
+| Estructura | Dos métodos: `before` y `after` | Un método: `adviseCall` |
+| Compartir datos entre antes y después | Con el `context` | Con variables locales |
+| ¿Soporta streaming? | Sí | No (necesitas `StreamAdvisor` aparte) |
+| Dificultad | Más simple | Más control |
+
+---
+
+## 7. Ejemplo 4: memoria de conversación
+
+**El problema:** el LLM **no tiene memoria**. Cada llamada es independiente; si le dices "Me llamo Carlos" y luego preguntas "¿Cómo me llamo?", no lo sabe.
+
+**La solución:** un advisor de memoria guarda los mensajes anteriores y **los reenvía** en cada petición.
+
+```java
+public ChatController_advisors(ChatModel chatModel) {
+
+    // 1. La memoria: guarda los últimos 10 mensajes
+    ChatMemory chatMemory = MessageWindowChatMemory.builder()
+            .maxMessages(10)
+            .build();
+
+    // 2. El advisor que usa esa memoria
+    this.chatClient = ChatClient.builder(chatModel)
+            .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
+            .build();
+}
+
+@GetMapping("/memoria")
+public String memoria(@RequestParam String mensaje) {
+    return chatClient.prompt()
+            .user(mensaje)
+            // 3. A qué conversación pertenece esta petición
+            .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, "usuario-1"))
+            .call()
+            .content();
+}
+```
+
+Qué es cada pieza:
+
+| Pieza | Función |
+|---|---|
+| `ChatMemory` | El **almacén** del historial. Por defecto vive en memoria RAM (se pierde al reiniciar la app). |
+| `MessageWindowChatMemory` | Implementación de ventana deslizante: conserva solo los **últimos N mensajes** (`maxMessages`). Así el prompt no crece sin límite. |
+| `MessageChatMemoryAdvisor` | El advisor. En `before()` **lee** el historial y lo inserta como mensajes; en `after()` **guarda** la nueva pregunta y respuesta. |
+| `CONVERSATION_ID` | Identificador de la conversación. Cada ID tiene su propio historial. Se pasa por el `context`. |
+
+**Cómo probarlo:**
+
+```
+GET /chats/memoria?mensaje=Me llamo Carlos
+GET /chats/memoria?mensaje=¿Cómo me llamo?      → "Te llamas Carlos"
+```
+
+Si cambias el `CONVERSATION_ID` (por ejemplo a `"usuario-2"`), el modelo **ya no recordará** a Carlos, porque es otra conversación. En una app real, ese ID debería venir del usuario autenticado o de la sesión, no estar fijo en el código.
+
+> `PromptChatMemoryAdvisor` hace lo mismo, pero en vez de añadir el historial como mensajes separados, lo mete **como texto dentro del system prompt**.
+
+---
+
+## 8. Ejemplo 5: seguridad con `SafeGuardAdvisor`
+
+Bloquea la petición si el mensaje contiene palabras prohibidas, **sin llegar a llamar al modelo** (ahorras costo).
+
+```java
+this.chatClient = ChatClient.builder(chatModel)
+        .defaultAdvisors(new SafeGuardAdvisor(List.of("contraseña", "tarjeta de crédito")))
+        .build();
+```
+
+Si el usuario escribe algo con esas palabras, el advisor responde con un mensaje de rechazo en lugar de enviar la consulta al LLM.
+
+---
+
+## 9. Advisors incluidos en Spring AI
+
+| Advisor | Para qué sirve |
+|---|---|
+| `SimpleLoggerAdvisor` | Imprime request y response en el log (requiere nivel `DEBUG`) |
+| `MessageChatMemoryAdvisor` | Memoria: inserta el historial como mensajes |
+| `PromptChatMemoryAdvisor` | Memoria: inserta el historial dentro del texto del system prompt |
+| `QuestionAnswerAdvisor` | RAG simple usando un `VectorStore` |
+| `SafeGuardAdvisor` | Bloquea peticiones con palabras sensibles |
+
+---
+
+## 10. Orden de ejecución (`getOrder()`)
+
+Regla: **menor número = se ejecuta primero en la ida y último en la vuelta.**
+
+Ejemplo con dos advisors, `A` con orden `0` y `B` con orden `10`:
+
+```
+before:  A  →  B  →  modelo
+after:   modelo  →  B  →  A
+```
+
+Es como una pila de capas: el que está más afuera (menor número) ve la petición original y la respuesta final.
+
+**¿Por qué importa?** Imagina un logger y la memoria:
+
+- Logger con orden **menor** que la memoria → el logger ve el prompt **sin** el historial.
+- Logger con orden **mayor** que la memoria → el logger ve el prompt **con** el historial ya insertado.
+
+Ninguno es "correcto": depende de lo que quieras registrar. Si dos advisors tienen el mismo orden, el resultado no está garantizado, así que conviene darles números distintos.
+
+---
+
+## 11. Dónde se registran
 
 | Forma | Alcance |
 |---|---|
-| `.defaultAdvisors(...)` en el builder | Todas las llamadas de ese `ChatClient` |
-| `.advisors(...)` en la petición | Solo esa llamada |
+| `.defaultAdvisors(...)` en el builder | **Todas** las llamadas de ese `ChatClient` |
+| `.advisors(...)` en la petición | **Solo** esa llamada |
 
-### 2.8 Ventajas y desventajas
+```java
+// Para todas las llamadas
+ChatClient.builder(chatModel)
+        .defaultAdvisors(new SimpleLoggerAdvisor())
+        .build();
+
+// Solo para esta petición
+chatClient.prompt()
+        .user("hola")
+        .advisors(new TiempoAdvisor())
+        .call()
+        .content();
+```
+
+Y con `.advisors(a -> a.param(clave, valor))` no registras un advisor nuevo: **pasas un parámetro** (por el `context`) a los advisors que ya están registrados, como el `CONVERSATION_ID`.
+
+---
+
+## 12. Errores comunes
+
+**1. Modificar el prompt y no usar el resultado.** Esta línea, que estaba comentada en el ejemplo original, **no hace nada**:
+
+```java
+// ❌ El resultado se descarta; el request sigue igual
+chatClientRequest.prompt().augmentSystemMessage("Eres un profesional");
+return chatClientRequest;
+```
+
+Como los objetos son inmutables, hay que construir un request nuevo y retornarlo:
+
+```java
+// ✅
+Prompt nuevo = chatClientRequest.prompt().augmentSystemMessage("Eres un profesional");
+return chatClientRequest.mutate().prompt(nuevo).build();
+```
+
+**2. `defaultAdvisors()` vacío.** Si lo dejas sin argumentos, no registras ningún advisor. Tu advisor puede estar perfecto y aun así no ejecutarse nunca.
+
+**3. No ver logs.** Falta `logging.level.org.springframework.ai.chat.client.advisor=DEBUG`.
+
+**4. No devolver nada útil.** Tanto `before()` como `after()` deben **retornar** el objeto (original o modificado). Retornar `null` rompe la cadena.
+
+**5. Memoria sin `CONVERSATION_ID`.** Si no lo pasas, todas las peticiones comparten la misma conversación por defecto, y los usuarios se mezclarían.
+
+---
+
+## 13. Ventajas y desventajas
 
 **Ventajas**
-- Reutilizables: escribes la lógica una vez y la aplicas a cualquier cliente.
-- Tu controller queda limpio.
-- Se pueden encadenar y ordenar.
+- **Reutilizables:** escribes la lógica una vez y la aplicas a cualquier `ChatClient`.
+- **Controller limpio:** la lógica transversal no ensucia tu código de negocio.
+- **Encadenables y ordenables:** combinas logging, memoria, seguridad y RAG.
 
 **Desventajas**
-- El orden importa y un orden incorrecto produce errores difíciles de ver.
-- Cada advisor de memoria o RAG agrega tokens al prompt (más costo y más lentitud).
-- Con modelos pequeños, un historial largo puede degradar la calidad de las respuestas.
+- **El orden importa** y un orden equivocado produce errores difíciles de ver.
+- Los advisors de **memoria y RAG añaden tokens** al prompt: más costo y más lentitud.
+- Con **modelos pequeños**, un historial largo puede empeorar la calidad de las respuestas.
 
 ---
 
 ## Resumen rápido
 
-- `useProviderStructuredOutput()` = usar la salida estructurada nativa del proveedor, más fiable que pedir JSON por prompt.
-- `validateSchema()` = comprobar que la respuesta cumple el esquema y fallar si no.
-- Un Advisor es un interceptor del `ChatClient`: logging, memoria, RAG y seguridad sin tocar el controller.
-- Se registran con `defaultAdvisors` (todo el cliente) o `.advisors(...)` (una sola petición), y `getOrder()` decide el orden.
+- Un **Advisor** intercepta la llamada al modelo: `before()` en la ida, `after()` en la vuelta.
+- `ChatClientRequest` / `ChatClientResponse` son **inmutables**: para cambiarlos, crea una copia con `mutate()` y **retórnala**.
+- El **`context`** es un mapa que viaja con la petición y sirve para compartir datos (por ejemplo, el `CONVERSATION_ID` o un tiempo de inicio).
+- `BaseAdvisor` (simple: `before`/`after`) vs `CallAdvisor` (control total con `chain.nextCall`).
+- `getOrder()`: menor número = primero en la ida, último en la vuelta.
+- Se registran con `.defaultAdvisors(...)` (todo el cliente) o `.advisors(...)` (una sola petición).
+- Incluidos: logging, memoria (2 variantes), RAG simple y `SafeGuardAdvisor`.

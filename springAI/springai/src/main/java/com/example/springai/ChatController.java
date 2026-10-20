@@ -98,7 +98,7 @@ public class ChatController {
         this.systemPrompt = systemPrompt;
     } */
 
-    //DefaultAdvisors
+
     public ChatController(
         @Qualifier("ollamaChatModel") ChatClient ollamaChatClient,
         @Qualifier("openAiChatModel") ChatClient openAiChatClient,
