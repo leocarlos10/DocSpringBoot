@@ -853,7 +853,7 @@ Antes de ver código, estas son las piezas que vas a encontrar:
 |---|---|
 | `ChatClientRequest` | La **petición** que viaja hacia el modelo. Contiene el `Prompt` (mensajes del sistema y del usuario, opciones) y un `context`. |
 | `ChatClientResponse` | La **respuesta** que vuelve del modelo. Contiene el `ChatResponse` (el texto generado y sus metadatos) y el mismo `context`. |
-| `context` | Un `Map<String, Object>` que viaja con la petición y la respuesta. Sirve para **pasar datos entre advisors** o entre `before()` y `after()`. Es también donde van parámetros como el `CONVERSATION_ID`. |
+| `context` | Un `Map<String, Object>` que viaja con la petición y la respuesta. Sirve para **pasar datos entre advisors** o entre `before()` y `after()`. Es también donde viajan parámetros por petición (como el `sessionId` de la sesión). |
 | `AdvisorChain` | La cadena de advisors. Es lo que le dice a un advisor "ahora sigue el siguiente". |
 | `BaseAdvisor` | Interfaz **simple** para crear advisors: solo implementas `before()` y `after()`. |
 | `CallAdvisor` | Interfaz **de control total** para llamadas normales (`.call()`): tú decides cuándo llamar al siguiente eslabón con `chain.nextCall(...)`. |
@@ -1086,56 +1086,238 @@ La clave es `chain.nextCall(request)`: **todo lo que escribas antes de esa líne
 
 ---
 
-## 7. Ejemplo 4: memoria de conversación
+## 7. Ejemplo 4: memoria de conversación con Session Memory (Spring AI 2.1+)
 
 **El problema:** el LLM **no tiene memoria**. Cada llamada es independiente; si le dices "Me llamo Carlos" y luego preguntas "¿Cómo me llamo?", no lo sabe.
 
-**La solución:** un advisor de memoria guarda los mensajes anteriores y **los reenvía** en cada petición.
+**La solución actual (Spring AI 2.1+):** usar **Session Memory** con `SessionAdvisors`.
+
+> En **Spring AI 2.1.0**, la API clásica `ChatMemory` (`MessageChatMemoryAdvisor`, `PromptChatMemoryAdvisor`, `MessageWindowChatMemory`) quedó **deprecada** (se eliminará en 3.0.0). El único advisor clásico que sigue vigente es `VectorStoreChatMemoryAdvisor`, porque busca por similitud semántica en un `VectorStore`.
+
+### Lo esencial de teoría (en 4 puntos)
+
+En vez de guardar una lista plana de mensajes que se borran al llenarse, Session Memory usa un **log inmutable (`append-only`) de eventos (`SessionEvent`)**:
+
+1. **Log completo vs. vista:** todo queda registrado, pero al LLM solo se le envía una **vista** activa del historial.
+2. **Respeta turnos completos (*turn-aware*):** al recortar, nunca parte un intercambio a la mitad ni deja una respuesta de *tool* sin su llamada.
+3. **Incluye *Tool Calling*:** persiste llamadas y respuestas de herramientas (algo que `ChatMemory` descartaba).
+4. **Sin `SystemMessage` en el historial:** el prompt de sistema es configuración de la app, así que se sigue enviando con `.defaultSystem(...)` o `.system(...)`.
+
+| Si vienes de Spring AI 2.0 (`ChatMemory`) | Equivalente en Spring AI 2.1+ (`Session Memory`) |
+|---|---|
+| `MessageChatMemoryAdvisor.builder(chatMemory)` | `SessionAdvisors.builder(sessionService)` |
+| `ChatMemory.CONVERSATION_ID` | `SessionAdvisors.session(sessionId)` |
+| `MessageWindowChatMemory` (`maxMessages`) | `EventFilter.lastN(n)` o compactación |
+| `InMemoryChatMemoryRepository` | `InMemorySessionRepository` |
+| `JdbcChatMemoryRepository` | `JdbcSessionRepository` (`spring-ai-starter-model-session-jdbc`) |
+| `chatMemory.get(id)` / `clear(id)` | `sessionService.getActiveMessages(id)` / `delete(id)` |
+
+---
+
+### Práctica paso a paso
+
+#### Paso 1: Dependencias en `pom.xml`
+
+Asegúrate de usar Spring AI **2.1.0 o superior** en `<spring-ai.version>` y elige dónde guardar las sesiones:
+
+**Opción A — En memoria RAM (ideal para practicar rápido, se pierde al reiniciar):**
+
+```xml
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-session-advisor</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-autoconfigure-model-session</artifactId>
+</dependency>
+```
+
+**Opción B — En base de datos relacional (PostgreSQL, MySQL, MariaDB, SQL Server, H2):**
+
+```xml
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-starter-model-session-jdbc</artifactId>
+</dependency>
+```
+
+Si eliges JDBC (con tu `DataSource` ya configurado), Spring Boot autoconfigura `JdbcSessionRepository` y `SessionService` por ti. Para crear las tablas automáticamente en desarrollo, añade en `application.properties` (o su equivalente en `application.yaml`):
+
+```properties
+spring.ai.session.jdbc.initialize-schema=always
+```
+
+#### Paso 2: Registrar `SessionRepository` (solo si usas Opción A en RAM)
+
+Si usas el starter JDBC, **salta este paso**. Si usas memoria RAM, define este `@Bean` para que Spring Boot autoconfigure `SessionService`:
 
 ```java
-public ChatController_advisors(ChatModel chatModel) {
+package com.example.springai.config;
 
-    // 1. La memoria: guarda los últimos 10 mensajes
-    ChatMemory chatMemory = MessageWindowChatMemory.builder()
-            .maxMessages(10)
-            .build();
+import org.springframework.ai.session.InMemorySessionRepository;
+import org.springframework.ai.session.SessionRepository;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
-    // 2. El advisor que usa esa memoria
-    this.chatClient = ChatClient.builder(chatModel)
-            .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
-            .build();
-}
+@Configuration
+public class SessionConfig {
 
-@GetMapping("/memoria")
-public String memoria(@RequestParam String mensaje) {
-    return chatClient.prompt()
-            .user(mensaje)
-            // 3. A qué conversación pertenece esta petición
-            .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, "usuario-1"))
-            .call()
-            .content();
+    @Bean
+    public SessionRepository sessionRepository() {
+        return new InMemorySessionRepository();
+    }
 }
 ```
 
-Qué es cada pieza:
+#### Paso 3: Configurar `ChatClient` y el endpoint en el Controller
 
-| Pieza | Función |
-|---|---|
-| `ChatMemory` | El **almacén** del historial. Por defecto vive en memoria RAM (se pierde al reiniciar la app). |
-| `MessageWindowChatMemory` | Implementación de ventana deslizante: conserva solo los **últimos N mensajes** (`maxMessages`). Así el prompt no crece sin límite. |
-| `MessageChatMemoryAdvisor` | El advisor. En `before()` **lee** el historial y lo inserta como mensajes; en `after()` **guarda** la nueva pregunta y respuesta. |
-| `CONVERSATION_ID` | Identificador de la conversación. Cada ID tiene su propio historial. Se pasa por el `context`. |
+`SessionAdvisors.builder(sessionService).build()` registra automáticamente dos advisors coordinados: `SessionTurnAdvisor` (gestiona la sesión, *tool calls* pendientes y compactación) y `SessionMemoryAdvisor` (inyecta la vista del historial y guarda los nuevos mensajes).
+
+```java
+package com.example.springai;
+
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.advisor.SessionAdvisors;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/chats")
+public class ChatController {
+
+    private final ChatClient chatClient;
+
+    // Spring Boot inyecta ChatClient.Builder y SessionService automáticamente
+    public ChatController(ChatClient.Builder builder, SessionService sessionService) {
+        this.chatClient = builder
+                .defaultSystem("Eres un asistente útil y respondes en español.")
+                .defaultAdvisors(SessionAdvisors.builder(sessionService).build())
+                .build();
+    }
+
+    @GetMapping("/memoria")
+    public String memoria(
+            @RequestParam String mensaje,
+            @RequestParam(defaultValue = "usuario-1") String sessionId) {
+
+        return chatClient.prompt()
+                .user(mensaje)
+                // Obligatorio: identifica la sesión de esta llamada
+                .advisors(SessionAdvisors.session(sessionId))
+                .call()
+                .content();
+    }
+}
+```
+
+> **Regla importante:** a diferencia de `ChatMemory` (que usaba `"default"` si olvidabas el ID), en Session Memory **pasar `.advisors(SessionAdvisors.session(sessionId))` es obligatorio** en cada petición. Si lo omites, lanza una excepción para evitar mezclar historiales entre usuarios.
 
 **Cómo probarlo:**
 
 ```
-GET /chats/memoria?mensaje=Me llamo Carlos
-GET /chats/memoria?mensaje=¿Cómo me llamo?      → "Te llamas Carlos"
+GET /chats/memoria?sessionId=usuario-1&mensaje=Me llamo Carlos
+GET /chats/memoria?sessionId=usuario-1&mensaje=¿Cómo me llamo?   → "Te llamas Carlos"
+GET /chats/memoria?sessionId=usuario-2&mensaje=¿Cómo me llamo?   → No lo sabe (otra sesión)
 ```
 
-Si cambias el `CONVERSATION_ID` (por ejemplo a `"usuario-2"`), el modelo **ya no recordará** a Carlos, porque es otra conversación. En una app real, ese ID debería venir del usuario autenticado o de la sesión, no estar fijo en el código.
+En una aplicación real, el `sessionId` debe venir del usuario autenticado, un UUID de conversación en BD o un identificador de sesión HTTP, no fijo en el código.
 
-> `PromptChatMemoryAdvisor` hace lo mismo, pero en vez de añadir el historial como mensajes separados, lo mete **como texto dentro del system prompt**.
+---
+
+#### Paso 4: Controlar el tamaño del historial (filtros y compactación)
+
+Con modelos locales pequeños (como `llama3.2:1b`) conviene limitar cuántos mensajes se envían al modelo para no saturar la ventana de contexto ni degradar las respuestas. Tienes dos formas:
+
+**A) Filtro rápido (`EventFilter.lastN`) — equivalente a `maxMessages`:**
+
+Limita los últimos `N` eventos que se envían al LLM sin borrar nada del repositorio (si el límite cae en medio de una llamada a *tool*, Spring AI extiende el inicio para no cortar el turno):
+
+```java
+import org.springframework.ai.session.EventFilter;
+import org.springframework.ai.session.advisor.SessionAdvisors;
+
+this.chatClient = builder
+        .defaultSystem("Eres un asistente útil y respondes en español.")
+        .defaultAdvisors(SessionAdvisors.builder(sessionService)
+                .memoryAdvisor(m -> m.eventFilter(EventFilter.lastN(10)))
+                .build())
+        .build();
+```
+
+**B) Compactación (`Compaction`) — ideal para chats largos:**
+
+Cuando se cumple una condición (**Trigger**), mueve el límite desde el que empieza la vista activa usando una **Strategy**:
+
+```java
+import org.springframework.ai.session.advisor.SessionAdvisors;
+import org.springframework.ai.session.compaction.TurnCountTrigger;
+import org.springframework.ai.session.compaction.WindowCompactionStrategy;
+
+this.chatClient = builder
+        .defaultSystem("Eres un asistente útil y respondes en español.")
+        .defaultAdvisors(SessionAdvisors.builder(sessionService)
+                .compaction(
+                        new TurnCountTrigger(10), // Al llegar a 10 turnos...
+                        WindowCompactionStrategy.builder()
+                                .keepLastTurns(4) // ...deja visibles solo los últimos 4
+                                .build()
+                )
+                .build())
+        .build();
+```
+
+Otras opciones útiles de compactación:
+- Triggers por tokens o combinados: `TokenCountTrigger` y `CompositeCompactionTrigger.anyOf(...)`.
+- Resumen automático: puedes pasar un `ChatModelSummarizer` para que un LLM resuma los turnos antiguos antes de sacarlos de la vista.
+
+---
+
+#### Paso 5: Ver historial, reiniciar sesión y detalles de producción
+
+Si necesitas mostrar el chat en pantalla o implementar un botón de **"Nuevo chat"**, inyecta `SessionService` en tu controller o servicio:
+
+```java
+import java.util.List;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.session.SessionService;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/sesiones")
+public class SessionManagementController {
+
+    private final SessionService sessionService;
+
+    public SessionManagementController(SessionService sessionService) {
+        this.sessionService = sessionService;
+    }
+
+    // Consultar mensajes activos de una sesión
+    @GetMapping("/{sessionId}")
+    public List<Message> historial(@PathVariable String sessionId) {
+        return sessionService.getActiveMessages(sessionId);
+    }
+
+    // Eliminar la sesión (botón "Nuevo chat")
+    @DeleteMapping("/{sessionId}")
+    public void reiniciar(@PathVariable String sessionId) {
+        sessionService.delete(sessionId);
+    }
+}
+```
+
+**Tres reglas operativas para producción:**
+1. **Expiración (TTL):** las sesiones caducan por defecto a los **60 días** (`spring.ai.session.time-to-live`), pero Spring no las borra automáticamente. Con JDBC, programa una tarea `@Scheduled` que llame a `sessionService.deleteExpiredSessions(Instant.now())`.
+2. **Sin concurrencia por sesión:** no envíes dos peticiones simultáneas con el mismo `sessionId`; las llamadas de una misma sesión deben ir secuenciales.
+3. **System prompt siempre explícito:** como `SystemMessage` no se guarda en la sesión, configúralo siempre en el `ChatClient` (`.defaultSystem(...)`) o en cada petición (`.system(...)`).
 
 ---
 
@@ -1158,8 +1340,9 @@ Si el usuario escribe algo con esas palabras, el advisor responde con un mensaje
 | Advisor | Para qué sirve |
 |---|---|
 | `SimpleLoggerAdvisor` | Imprime request y response en el log (requiere nivel `DEBUG`) |
-| `MessageChatMemoryAdvisor` | Memoria: inserta el historial como mensajes |
-| `PromptChatMemoryAdvisor` | Memoria: inserta el historial dentro del texto del system prompt |
+| `SessionAdvisors` (`SessionTurnAdvisor` + `SessionMemoryAdvisor`) | Memoria de conversación en Spring AI 2.1+: gestiona turnos, historial y compactación |
+| `MessageChatMemoryAdvisor` / `PromptChatMemoryAdvisor` | Memoria clásica (**deprecados** en Spring AI 2.1+, sustituidos por `SessionAdvisors`) |
+| `VectorStoreChatMemoryAdvisor` | Memoria semántica usando un `VectorStore` (no deprecado) |
 | `QuestionAnswerAdvisor` | RAG simple usando un `VectorStore` |
 | `SafeGuardAdvisor` | Bloquea peticiones con palabras sensibles |
 
@@ -1208,7 +1391,7 @@ chatClient.prompt()
         .content();
 ```
 
-Y con `.advisors(a -> a.param(clave, valor))` no registras un advisor nuevo: **pasas un parámetro** (por el `context`) a los advisors que ya están registrados, como el `CONVERSATION_ID`.
+Y con `.advisors(a -> a.param(clave, valor))` o helpers como `SessionAdvisors.session(sessionId)` no registras un advisor nuevo: **pasas parámetros** (por el `context`) a los advisors que ya están registrados.
 
 ---
 
@@ -1236,7 +1419,7 @@ return chatClientRequest.mutate().prompt(nuevo).build();
 
 **4. No devolver nada útil.** Tanto `before()` como `after()` deben **retornar** el objeto (original o modificado). Retornar `null` rompe la cadena.
 
-**5. Memoria sin `CONVERSATION_ID`.** Si no lo pasas, todas las peticiones comparten la misma conversación por defecto, y los usuarios se mezclarían.
+**5. Memoria sin `sessionId`.** En Session Memory (2.1+), olvidar `.advisors(SessionAdvisors.session(sessionId))` lanza una excepción. Además, evita enviar peticiones concurrentes con el mismo `sessionId`.
 
 ---
 
@@ -1258,8 +1441,8 @@ return chatClientRequest.mutate().prompt(nuevo).build();
 
 - Un **Advisor** intercepta la llamada al modelo: `before()` en la ida, `after()` en la vuelta.
 - `ChatClientRequest` / `ChatClientResponse` son **inmutables**: para cambiarlos, crea una copia con `mutate()` y **retórnala**.
-- El **`context`** es un mapa que viaja con la petición y sirve para compartir datos (por ejemplo, el `CONVERSATION_ID` o un tiempo de inicio).
+- El **`context`** es un mapa que viaja con la petición y sirve para compartir datos (por ejemplo, el `sessionId` de la sesión o un tiempo de inicio).
 - `BaseAdvisor` (simple: `before`/`after`) vs `CallAdvisor` (control total con `chain.nextCall`).
 - `getOrder()`: menor número = primero en la ida, último en la vuelta.
 - Se registran con `.defaultAdvisors(...)` (todo el cliente) o `.advisors(...)` (una sola petición).
-- Incluidos: logging, memoria (2 variantes), RAG simple y `SafeGuardAdvisor`.
+- Incluidos: logging, `SessionAdvisors` (memoria en 2.1+), RAG y `SafeGuardAdvisor`.
