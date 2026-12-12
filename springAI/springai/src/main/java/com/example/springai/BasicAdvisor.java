@@ -1,4 +1,4 @@
-package com.example.springai.advisor;
+package com.example.springai;
 
 import org.springframework.ai.chat.client.ChatClientRequest;
 import org.springframework.ai.chat.client.ChatClientResponse;
@@ -19,10 +19,12 @@ public class BasicAdvisor implements BaseAdvisor {
     }
 
     @Override
-    public ChatClientRequest before(ChatClientRequest chatClientRequest, AdvisorChain advisorChain) {
+    public ChatClientRequest before(ChatClientRequest Request, AdvisorChain advisorChain) {
         // Aquí puedes modificar la solicitud de chat antes de que se envíe al modelo. Por ejemplo, puedes agregar un mensaje del sistema, cambiar el tono de la conversación o aplicar otras configuraciones según tus necesidades.
-        /* chatClientRequest.prompt().augmentSystemMessage("Eres un profesional y respondes con respeto"); */
-       return chatClientRequest;
+        // 
+         var promptModficado = Request.prompt().augmentSystemMessage("Eres un profesional y respondes con respeto"); 
+       return Request.mutate().prompt(promptModficado)
+       .build();
     }
 
     @Override
