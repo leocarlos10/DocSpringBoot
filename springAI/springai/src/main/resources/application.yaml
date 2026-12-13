@@ -5,3 +5,5 @@ spring:
     ollama:
       chat:
         model: llama3.2:1b
+      embedding:
+        model: nomic-embed-text
