@@ -1145,7 +1145,7 @@ Asegúrate de usar Spring AI **2.1.0 o superior** en `<spring-ai.version>` y eli
 Si eliges JDBC (con tu `DataSource` ya configurado), Spring Boot autoconfigura `JdbcSessionRepository` y `SessionService` por ti. Para crear las tablas automáticamente en desarrollo, añade en `application.properties` (o su equivalente en `application.yaml`):
 
 ```properties
-spring.ai.session.jdbc.initialize-schema=always
+spring.ai.session.repository.jdbc.initialize-schema=always
 ```
 
 #### Paso 2: Registrar `SessionRepository` (solo si usas Opción A en RAM)
@@ -1165,7 +1165,7 @@ public class SessionConfig {
 
     @Bean
     public SessionRepository sessionRepository() {
-        return new InMemorySessionRepository();
+        return InMemorySessionRepository.builder().build();
     }
 }
 ```
@@ -1243,7 +1243,7 @@ import org.springframework.ai.session.advisor.SessionAdvisors;
 this.chatClient = builder
         .defaultSystem("Eres un asistente útil y respondes en español.")
         .defaultAdvisors(SessionAdvisors.builder(sessionService)
-                .memoryAdvisor(m -> m.eventFilter(EventFilter.lastN(10)))
+                .memory(m -> m.eventFilter(EventFilter.lastN(10)))
                 .build())
         .build();
 ```
@@ -1263,7 +1263,7 @@ this.chatClient = builder
                 .compaction(
                         new TurnCountTrigger(10), // Al llegar a 10 turnos...
                         WindowCompactionStrategy.builder()
-                                .keepLastTurns(4) // ...deja visibles solo los últimos 4
+                                .lastTurns(4) // ...deja visibles solo los últimos 4
                                 .build()
                 )
                 .build())
